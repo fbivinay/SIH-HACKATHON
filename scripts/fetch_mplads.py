@@ -21,6 +21,7 @@ import pathlib
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 API = "https://api.empoweredindian.in/api/export"
@@ -39,9 +40,10 @@ OUT_DIR = pathlib.Path(__file__).resolve().parent.parent / "MPLADS DATA"
 csv.field_size_limit(10 * 1024 * 1024)
 
 
-def open_export(endpoint, ls_term, attempts=3):
+def open_export(endpoint, ls_term, state=None, attempts=3):
     """GET one export as a streaming text handle. Retries on transient errors."""
-    url = f"{API}/{endpoint}?ls_term={ls_term}"
+    query = {"ls_term": ls_term, **({"state": state} if state else {})}
+    url = f"{API}/{endpoint}?{urllib.parse.urlencode(query)}"
     # The API 403s urllib's default User-Agent.
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     for attempt in range(1, attempts + 1):
@@ -49,10 +51,45 @@ def open_export(endpoint, ls_term, attempts=3):
             resp = urllib.request.urlopen(req, timeout=180)
             return io.TextIOWrapper(resp, encoding="utf-8", newline="")
         except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as exc:
-            if attempt == attempts:
+            # A 4xx other than 429 is the API's answer, not a glitch.
+            permanent = (isinstance(exc, urllib.error.HTTPError)
+                         and 400 <= exc.code < 500 and exc.code != 429)
+            if attempt == attempts or permanent:
                 raise
             print(f"    retry {attempt}/{attempts - 1} after {exc}", file=sys.stderr)
             time.sleep(2 * attempt)
+
+
+def term_states(ls_term):
+    """State names for a term, read from mp-summary (one row per MP, small)."""
+    with open_export("mp-summary", ls_term) as stream:
+        return sorted({row["State"] for row in csv.DictReader(stream) if row["State"]})
+
+
+def term_chunks(endpoint, ls_term):
+    """Yield (state, stream) pairs covering the whole term.
+
+    Since 2026-12-12 the API refuses exports over 50,000 rows with a 413, which
+    completed-works and expenditures exceed. Those are fetched state by state.
+    """
+    try:
+        stream = open_export(endpoint, ls_term)
+    except urllib.error.HTTPError as exc:
+        if exc.code != 413:
+            raise
+    else:
+        yield None, stream
+        return
+    # ponytail: rows whose State is absent from mp-summary would be skipped;
+    # add a total-count check if the API ever exposes one.
+    for state in term_states(ls_term):
+        try:
+            stream = open_export(endpoint, ls_term, state)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:  # no rows for this state
+                continue
+            raise
+        yield state, stream
 
 
 def merge_terms(endpoint, out_path):
@@ -63,23 +100,29 @@ def merge_terms(endpoint, out_path):
         writer = csv.writer(fh, quoting=csv.QUOTE_ALL)
         for term in TERMS:
             print(f"  ls_term={term} ...", end="", flush=True)
-            with open_export(endpoint, term) as stream:
-                reader = csv.reader(stream)
-                incoming_header = next(reader)
-                if header is None:
-                    header = incoming_header + ["ls_term"]
-                    writer.writerow(header)
-                elif incoming_header + ["ls_term"] != header:
-                    raise SystemExit(
-                        f"{endpoint}: header changed between terms\n"
-                        f"  expected {header}\n  got      {incoming_header}"
-                    )
-                term_rows = 0
-                for row in reader:
-                    writer.writerow(row + [term])
-                    term_rows += 1
+            term_rows = 0
+            for state, stream in term_chunks(endpoint, term):
+                with stream:
+                    reader = csv.reader(stream)
+                    incoming_header = next(reader)
+                    if header is None:
+                        header = incoming_header + ["ls_term"]
+                        writer.writerow(header)
+                    elif incoming_header + ["ls_term"] != header:
+                        raise SystemExit(
+                            f"{endpoint}: header changed between terms\n"
+                            f"  expected {header}\n  got      {incoming_header}"
+                        )
+                    col = incoming_header.index("State") if state else None
+                    for row in reader:
+                        # The state filter is case-insensitive; keep only exact
+                        # matches so a loose match can't double-count rows.
+                        if state and row[col].casefold() != state.casefold():
+                            continue
+                        writer.writerow(row + [term])
+                        term_rows += 1
             rows_written += term_rows
-            print(f" {term_rows} rows")
+            print(f" {term_rows} rows" + (" (by state)" if state else ""))
     return header, rows_written
 
 
@@ -124,7 +167,7 @@ def self_check():
     sample = '"Work ID","Work Description"\r\n1,"Road, phase 2\nsecond line"\r\n'
 
     real_open = globals()["open_export"]
-    globals()["open_export"] = lambda endpoint, ls_term, attempts=3: io.StringIO(sample)
+    globals()["open_export"] = lambda endpoint, ls_term, state=None, attempts=3: io.StringIO(sample)
     try:
         tmp = OUT_DIR.parent / ".fetch_mplads_selfcheck.csv"
         header, rows = merge_terms("fake", tmp)
@@ -139,10 +182,27 @@ def self_check():
         # A stream cut mid-row is refetched, not fatal.
         cut = sample[:sample.index("\r\n") + 3]  # header, then one field of a row
         streams = iter([cut, sample, sample, sample])
-        globals()["open_export"] = lambda endpoint, ls_term, attempts=3: io.StringIO(next(streams))
+        globals()["open_export"] = lambda endpoint, ls_term, state=None, attempts=3: io.StringIO(next(streams))
         real_sleep, time.sleep = time.sleep, lambda s: None
         try:
             assert fetch_verified("fake", tmp) == (len(TERMS), len(TERMS))
+        finally:
+            time.sleep = real_sleep
+
+        # Over the API's 50k-row cap: 413, then fetched per state listed in
+        # mp-summary. 404 = state has no rows; loose matches are dropped.
+        def capped(endpoint, ls_term, state=None, attempts=3):
+            if endpoint == "mp-summary":
+                return io.StringIO('"MP Name","State"\r\na,Goa\r\nb,Kerala\r\n')
+            if state is None:
+                raise urllib.error.HTTPError("u", 413, "Payload Too Large", None, None)
+            if state == "Kerala":
+                raise urllib.error.HTTPError("u", 404, "Not Found", None, None)
+            return io.StringIO('"Work ID","State"\r\n1,Goa\r\n2,GOA\r\n3,North Goa\r\n')
+        globals()["open_export"] = capped
+        real_sleep, time.sleep = time.sleep, lambda s: None
+        try:
+            assert fetch_verified("fake", tmp) == (2 * len(TERMS), 2 * len(TERMS))
         finally:
             time.sleep = real_sleep
         tmp.unlink()
