@@ -32,6 +32,11 @@ on:
     # takes 20 minutes never overlaps a live demo or someone's browsing.
     - cron: "30 19 * * *"
   workflow_dispatch:
+    inputs:
+      force_score:
+        description: "Re-score even if the data is unchanged (e.g. after changing scoring.py)"
+        type: boolean
+        default: false
 
 # Two refreshes writing to the same tables would race, exactly as happened once
 # during development. Never run this concurrently with itself.
@@ -192,6 +197,7 @@ jobs:
         if: steps.config.outputs.configured == 'true'
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          SCORE_FORCE: ${{ inputs.force_score && '1' || '' }}
         # ~20 minutes: embeds 246,765 descriptions and then runs the cohort
         # detectors over 270,934 payments. Not hung.
         run: python data/scoring.py
