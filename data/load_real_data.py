@@ -601,8 +601,37 @@ def load(conn, df, rejects):
         cur.execute("SELECT EXISTS (SELECT 1 FROM projects WHERE source <> 'real')")
         if cur.fetchone()[0]:
             cur.execute("DELETE FROM projects WHERE source = 'real'")
+            execute_values(
+                cur,
+                f"INSERT INTO projects ({', '.join(INSERT_COLUMNS)}) VALUES %s",
+                rows,
+                page_size=1000,
+            )
         else:
-            cur.execute("TRUNCATE projects RESTART IDENTITY CASCADE")
+            # Even TRUNCATE stopped being enough: it keeps the old file until
+            # COMMIT, so a rewrite needs a second full copy of the table. At
+            # 267,788 works that was 363 MB at rest + 145 MB = 508 MB against
+            # 512, and every refresh from 2026-12-17 refused to run. Most works
+            # are identical night to night, so write only the difference:
+            # delete works the source withdrew, insert new ones, and update a
+            # row only when a value actually changed. Still one transaction,
+            # so readers see last night's set or tonight's, never a mix.
+            cur.execute("SELECT work_key FROM projects")
+            gone = {k for (k,) in cur.fetchall()} - {r[0] for r in rows}
+            if gone:
+                cur.execute("DELETE FROM projects WHERE work_key = ANY(%s)", [sorted(gone)])
+            cols = ", ".join(INSERT_COLUMNS)
+            new = ", ".join(f"EXCLUDED.{c}" for c in INSERT_COLUMNS)
+            old = ", ".join(f"projects.{c}" for c in INSERT_COLUMNS)
+            execute_values(
+                cur,
+                f"""INSERT INTO projects ({cols}) VALUES %s
+                    ON CONFLICT (work_key) WHERE work_key IS NOT NULL
+                    DO UPDATE SET ({cols}) = ({new})
+                    WHERE ({old}) IS DISTINCT FROM ({new})""",
+                rows,
+                page_size=1000,
+            )
 
         # project_scores is deliberately NOT cleared here. It used to be, because
         # it was keyed on a serial this reload reassigns, so a surviving score
@@ -611,12 +640,6 @@ def load(conn, df, rejects):
         # to the right works while tonight's are computed, and write_scores
         # swaps them in one transaction. Truncating here instead left the whole
         # site showing no scores for the ~25 minutes in between.
-        execute_values(
-            cur,
-            f"INSERT INTO projects ({', '.join(INSERT_COLUMNS)}) VALUES %s",
-            rows,
-            page_size=1000,
-        )
         if rejects:
             # Clear this run's own files first. rejected_rows never cleared, so
             # loading the same extract twice counted every rejection twice -
@@ -692,7 +715,11 @@ if __name__ == "__main__":
                   f"({fingerprint[:12]}). Nothing rewritten.")
             sys.exit(0)
 
-        check_headroom(conn, ["projects", "expenditures", "mps"])
+        # projects is no longer rewritten whole (see load), so only the
+        # tables that still are count toward the peak.
+        # ponytail: project_scores (120 MB, scoring.py) is still a full
+        # rewrite; give it the same diff treatment when its peak nears 497 MB.
+        check_headroom(conn, ["expenditures", "mps"])
         inserted, rejected = with_lock_retry(conn, load, df, rejects, label="load works")
         if mp_df is None:
             print("No mplads_mp_summary_*.csv in the snapshot - skipping MP aggregates.")
