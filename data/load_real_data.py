@@ -717,8 +717,6 @@ if __name__ == "__main__":
 
         # projects is no longer rewritten whole (see load), so only the
         # tables that still are count toward the peak.
-        # ponytail: project_scores (120 MB, scoring.py) is still a full
-        # rewrite; give it the same diff treatment when its peak nears 497 MB.
         check_headroom(conn, ["expenditures", "mps"])
         inserted, rejected = with_lock_retry(conn, load, df, rejects, label="load works")
         if mp_df is None:

@@ -536,7 +536,7 @@ SCORE_COLUMNS = [
 
 
 def write_scores(conn, df):
-    """Replace project_scores wholesale.
+    """Bring project_scores in line with this run's scores.
 
     This used to UPDATE every row of `projects`. Postgres writes a new version
     of each row an UPDATE touches, so a run doubled a 161 MB table and took the
@@ -544,11 +544,11 @@ def write_scores(conn, df):
     only by a VACUUM FULL, which needs room for a whole copy of the table at
     exactly the moment there is none.
 
-    TRUNCATE reclaims in the same statement, so this table stays the size of
-    its contents and `projects` is never rewritten after the load. Reads go
-    through the projects_scored view, which joins the two back together.
+    Scores live in their own table, so `projects` is never rewritten after
+    the load. Reads go through the projects_scored view, which joins the two
+    back together.
 
-    The TRUNCATE and the INSERT share one transaction, so a reader either sees
+    The delete and the upsert share one transaction, so a reader either sees
     the whole previous run or the whole new one, never an empty table. That is
     what lets the loader leave this table alone: rows keyed on work_key stay
     correctly attached to their works until the moment they are replaced.
@@ -567,28 +567,29 @@ def write_scores(conn, df):
         )
         for _, row in df.iterrows()
     ]
-    # TRUNCATE holds the old file until COMMIT (measured - see
-    # load_real_data.check_headroom), so this rewrite needs headroom equal to
-    # the table's own size. Refuse with the arithmetic rather than die on
-    # DiskFull two thirds of the way through the INSERT.
+    # A wholesale TRUNCATE + INSERT kept the old file until COMMIT, so it
+    # needed a second full copy of the table: 370 MB at rest + 120 MB = 490 MB
+    # on 2027-01-01, a few MB short of refusing. Write only the difference
+    # instead - drop scores for works that are gone, add new ones, and rewrite
+    # a row only when a value changed. Still one transaction, so a reader sees
+    # the whole previous run or the whole new one.
+    #
+    # No headroom refusal any more: the cost is the changed rows, not the
+    # table. If even that overflows, the INSERT fails, the transaction rolls
+    # back and the previous run's scores are intact.
+    cols = ", ".join(SCORE_COLUMNS)
+    new = ", ".join(f"EXCLUDED.{c}" for c in SCORE_COLUMNS)
+    old = ", ".join(f"project_scores.{c}" for c in SCORE_COLUMNS)
     with conn.cursor() as cur:
-        cur.execute("SELECT pg_database_size(current_database()), "
-                    "pg_total_relation_size('project_scores')")
-        at_rest, table = cur.fetchone()
-    conn.rollback()
-    limit = 512 * 1024 * 1024
-    mb = lambda b: f"{b / 1048576:.0f} MB"
-    print(f"headroom: database {mb(at_rest)} at rest, project_scores {mb(table)}, "
-          f"peak {mb(at_rest + table)} against {mb(limit)}")
-    if at_rest + table > limit * 0.97:
-        raise SystemExit(f"refusing to write scores: rewrite would peak at "
-                         f"{mb(at_rest + table)} against {mb(limit)}. Nothing written; "
-                         f"the previous run's scores are intact.")
-    with conn.cursor() as cur:
-        cur.execute("TRUNCATE project_scores")
+        cur.execute("SELECT work_key FROM project_scores")
+        gone = {k for (k,) in cur.fetchall()} - {r[0] for r in rows}
+        if gone:
+            cur.execute("DELETE FROM project_scores WHERE work_key = ANY(%s)", [sorted(gone)])
         execute_values(
             cur,
-            f"INSERT INTO project_scores ({', '.join(SCORE_COLUMNS)}) VALUES %s",
+            f"""INSERT INTO project_scores ({cols}) VALUES %s
+                ON CONFLICT (work_key) DO UPDATE SET ({cols}) = ({new})
+                WHERE ({old}) IS DISTINCT FROM ({new})""",
             rows,
             page_size=1000,
         )

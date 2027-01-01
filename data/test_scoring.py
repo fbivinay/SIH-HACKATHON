@@ -524,10 +524,12 @@ def test_scores_are_keyed_on_something_a_reload_cannot_move():
         "between the load finishing and scoring catching up"
     )
 
-    # TRUNCATE and INSERT in one transaction is what lets the loader leave the
-    # table alone: a reader sees the whole previous run or the whole new one.
+    # Delete, upsert and commit in one transaction is what lets the loader
+    # leave the table alone: a reader sees the whole previous run or the new one.
+    # Not TRUNCATE: that needs a second full copy of the table until COMMIT.
     write_body = inspect.getsource(scoring.write_scores)
-    assert "TRUNCATE project_scores" in write_body
+    assert "ON CONFLICT (work_key)" in write_body
+    assert "TRUNCATE project_scores" not in write_body
     assert write_body.count("conn.commit()") == 1, (
         "the clear and the refill must commit together or readers see empty"
     )
