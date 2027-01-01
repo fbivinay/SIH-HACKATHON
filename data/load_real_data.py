@@ -341,6 +341,17 @@ def check_headroom(conn, tables):
     print(f"headroom: database {mb(at_rest)} at rest, largest rewrite {mb(biggest)}, "
           f"peak {mb(peak)} against {mb(NEON_LIMIT_BYTES)}")
     if peak > NEON_LIMIT_BYTES * 0.97:
+        # Say where the space is, so "free space" has somewhere to start.
+        with conn.cursor() as cur:
+            cur.execute(
+                """SELECT c.relname, pg_total_relation_size(c.oid), pg_indexes_size(c.oid)
+                   FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                   WHERE c.relkind IN ('r', 'm') AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+                   ORDER BY 2 DESC LIMIT 15"""
+            )
+            for name, total, idx in cur.fetchall():
+                print(f"  {name:<28} {mb(total):>8}  (indexes {mb(idx)})")
+        conn.rollback()
         raise SystemExit(
             f"refusing to load: a full rewrite would peak at {mb(peak)}, over the "
             f"{mb(NEON_LIMIT_BYTES)} limit. Nothing has been written. Free space "
